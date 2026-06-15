@@ -432,26 +432,26 @@ if __name__ == "__main__":
             model.eval()
 
             # Visualise multiple lightning samples from the validation set
-            NUM_VIZ_SAMPLES = 10  # how many different lightning events to plot
+            NUM_VIZ_SAMPLES = 50  # how many different lightning events to plot
 
             for viz_i in range(NUM_VIZ_SAMPLES):
                 try:
-                    inspection_result = inspect_probability_maps(
-                        model,
-                        val_loader,
-                        device,
-                        output_dir="training/visualizations",
-                        batch_index=1,
-                        sample_index=0,
-                        input_channel=1,
-                        decision_threshold=model_config.decision_threshold,
-                        thresholds=model_config.visualization_thresholds,
-                        prefix=f"val_{experiment_tag}_s{viz_i:02d}",
-                        require_lightning=True,
-                        lightning_occurrence_index=viz_i,
-                        channel_names=case_config.input_channel_names,
-                        sample_metadata=sample_groups,
-                    )
+                    # inspection_result = inspect_probability_maps(
+                    #     model,
+                    #     val_loader,
+                    #     device,
+                    #     output_dir="training/visualizations",
+                    #     batch_index=1,
+                    #     sample_index=0,
+                    #     input_channel=1,
+                    #     decision_threshold=model_config.decision_threshold,
+                    #     thresholds=model_config.visualization_thresholds,
+                    #     prefix=f"val_{experiment_tag}_s{viz_i:02d}",
+                    #     require_lightning=True,
+                    #     lightning_occurrence_index=viz_i,
+                    #     channel_names=case_config.input_channel_names,
+                    #     sample_metadata=sample_groups,
+                    # )
 
                     inspect_geo_probability_map(
                         model,
@@ -487,9 +487,14 @@ if __name__ == "__main__":
                             sample_metadata=sample_groups,
                         )
 
-                except ValueError:
-                    # Fewer than NUM_VIZ_SAMPLES lightning events in val set — stop early
+                except ValueError as e:
+                    print(f"ValueError caught: {e}")
                     print(f"Only {viz_i} lightning samples found in val set — stopping visualisation.")
+                    break
+                except Exception as e:
+                    import traceback
+                    print(f"Unexpected error: {type(e).__name__}: {e}")
+                    traceback.print_exc()
                     break
 
     else:

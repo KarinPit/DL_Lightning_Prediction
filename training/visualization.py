@@ -674,8 +674,24 @@ def inspect_geo_probability_map(
         probability_bounds
     )
 
+    # Build a human-readable timestamp label for titles/filenames
+    # sample_label format: "Case1_Nov_2022_23_25__2022-11-24_09_00_00"
+    # Extract just the datetime part after "__" if present
+    raw_label = sample_label if sample_label is not None else f"batch{batch_index}_sample{sample_index}"
+    if "__" in str(raw_label):
+        dt_part = str(raw_label).split("__")[-1]  # e.g. "2022-11-24_09_00_00"
+        try:
+            from datetime import datetime
+            dt = datetime.strptime(dt_part, "%Y-%m-%d_%H_%M_%S")
+            timestamp_label = dt.strftime("%d %b %Y, %H:%M UTC")
+        except Exception:
+            timestamp_label = dt_part
+    else:
+        timestamp_label = str(raw_label)
+    safe_ts = str(raw_label).replace("/", "-").replace(":", "-").replace(" ", "_")
+
     figure_path = os.path.join(
-        output_dir, f"{prefix}_batch{batch_index}_sample{sample_index}_maps.png"
+        output_dir, f"{prefix}_{safe_ts}_maps.png"
     )
 
     # Real lightning pixels as a masked array — transparent where no lightning
@@ -692,42 +708,69 @@ def inspect_geo_probability_map(
 
     extent = [min_lon, max_lon, min_lat, max_lat]
 
-    # ── Panel 1: Predicted probability + real lightning pixels in red ─────
+    # Build lat/lon grids for contour plotting
+    # ERA5 stores rows north→south (row 0 = max_lat), so lats must go max→min
+    lats = np.linspace(max_lat, min_lat, prob_map.shape[0])
+    lons = np.linspace(min_lon, max_lon, prob_map.shape[1])
+    LON, LAT = np.meshgrid(lons, lats)
+
+    # Lightning pixel centres as scatter points
+    lat_idxs, lon_idxs = np.where(lightning_mask)
+    lightning_lats_pts = lats[lat_idxs]
+    lightning_lons_pts = lons[lon_idxs]
+
+    contour_levels = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0]
+
+    # ── Panel 1: Probability contours + red star markers for lightning ────
     _apply_geo_axis_style(axes[0], min_lon, max_lon, min_lat, max_lat)
-    im_prob = axes[0].imshow(
-        prob_map,
-        cmap=probability_cmap,
-        norm=probability_norm,
-        extent=extent,
-        origin="lower",
+    cf = axes[0].contourf(
+        LON, LAT, prob_map,
+        levels=contour_levels,
+        cmap="YlOrRd",
+        transform=ccrs.PlateCarree(),
+        alpha=0.85,
+    )
+    axes[0].contour(
+        LON, LAT, prob_map,
+        levels=contour_levels,
+        colors="k", linewidths=0.4,
+        transform=ccrs.PlateCarree(),
+        alpha=0.3,
+    )
+    if len(lightning_lats_pts) > 0:
+        axes[0].scatter(
+            lightning_lons_pts, lightning_lats_pts,
+            c="red", s=60, marker="*", zorder=5,
+            transform=ccrs.PlateCarree(), label=f"Observed lightning ({n_lightning} cells)",
+        )
+        axes[0].legend(loc="lower left", fontsize=8, framealpha=0.8)
+    axes[0].set_title(f"Predicted Probability  —  {timestamp_label}\n(red ★ = observed lightning)")
+    plt.colorbar(cf, ax=axes[0], fraction=0.046, pad=0.04)
+
+    # ── Panel 2: Binary prediction contour + red star markers ────────────
+    _apply_geo_axis_style(axes[1], min_lon, max_lon, min_lat, max_lat)
+    axes[1].contourf(
+        LON, LAT, pred_binary_map,
+        levels=[0.5, 1.0],
+        colors=["white"],
+        transform=ccrs.PlateCarree(),
+        alpha=0.6,
+    )
+    axes[1].contour(
+        LON, LAT, pred_binary_map,
+        levels=[0.5],
+        colors=["white"], linewidths=1.5,
         transform=ccrs.PlateCarree(),
     )
-    axes[0].imshow(
-        true_masked,
-        cmap=mcolors.ListedColormap(["red"]),
-        vmin=0.5, vmax=1.0,
-        extent=extent, origin="lower", transform=ccrs.PlateCarree(),
-        alpha=0.85,
-    )
-    axes[0].set_title(f"Predicted Probability  (red = observed lightning, {n_lightning} cells)")
-    plt.colorbar(im_prob, ax=axes[0], fraction=0.046, pad=0.04, ticks=probability_bounds)
-
-    # ── Panel 2: Binary prediction + real lightning pixels in red ─────────
-    _apply_geo_axis_style(axes[1], min_lon, max_lon, min_lat, max_lat)
-    axes[1].imshow(
-        pred_binary_map,
-        cmap="gray", vmin=0.0, vmax=1.0,
-        extent=extent, origin="lower", transform=ccrs.PlateCarree(),
-    )
-    axes[1].imshow(
-        true_masked,
-        cmap=mcolors.ListedColormap(["red"]),
-        vmin=0.5, vmax=1.0,
-        extent=extent, origin="lower", transform=ccrs.PlateCarree(),
-        alpha=0.85,
-    )
+    if len(lightning_lats_pts) > 0:
+        axes[1].scatter(
+            lightning_lons_pts, lightning_lats_pts,
+            c="red", s=60, marker="*", zorder=5,
+            transform=ccrs.PlateCarree(), label=f"Observed lightning ({n_lightning} cells)",
+        )
+        axes[1].legend(loc="lower left", fontsize=8, framealpha=0.8)
     axes[1].set_title(
-        f"Pred >= {decision_threshold} ({n_pred} cells)  (red = observed lightning)"
+        f"Pred >= {decision_threshold} ({n_pred} cells)  (red ★ = observed lightning)"
     )
 
     fig.tight_layout()

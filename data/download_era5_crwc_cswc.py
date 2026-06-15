@@ -13,7 +13,7 @@ import cdsapi
 import os
 import zipfile
 
-BASE_PATH = '/home/ubuntu/Desktop/local_raw_data'
+BASE_PATH = '/home/ec2-user/local_processed_data/ERA5'
 
 CASES = [
     {'name': 'Case1_Nov_2022_23_25', 'year': ['2022'], 'month': ['11'], 'day': ['23','24','25']},
@@ -25,8 +25,8 @@ CASES = [
 
 # Only the two variables missing from ARCO
 MISSING_VARS = [
-    'specific_rain_water_content',   # crwc
-    'specific_snow_water_content',   # cswc
+    'specific_snow_water_content', # cswc
+    'geopotential', # z  ← needed for LPI layer depth calculation
 ]
 
 # All 37 ERA5 pressure levels

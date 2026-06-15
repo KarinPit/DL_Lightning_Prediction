@@ -303,7 +303,7 @@ def build_and_save_tensors_era5(tensor_path, atm_params, case_config):
 
     lookback  = getattr(case_config, 'lookback_hours', 1)
     n_vars    = len(atm_params)
-    era5_base = os.path.join(MAIN_PATH, 'thesis-bucket', 'Processed_Data', 'ERA5')
+    era5_base = os.path.join(MAIN_PATH, 'ERA5')
 
     for case in case_config.train_case_names:
         case_era5_path = os.path.join(era5_base, case, case_config.time_res)

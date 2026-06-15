@@ -1,4 +1,4 @@
-MAIN_PATH = "/home/ec2-user/"
+MAIN_PATH = "/home/ec2-user/local_processed_data"
 
 CASES = [
     "Case1_Nov_2022_23_25",

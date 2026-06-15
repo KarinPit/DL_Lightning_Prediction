@@ -2,19 +2,16 @@
 ERA5 + ENTLN Processing Pipeline  —  ARCO-ERA5 edition
 Streams ERA5 data directly from Google Cloud Storage (no local NC files needed).
 Loads the entire case time range in ONE batch fetch, then iterates in memory.
-crwc + cswc are loaded from local CDS-downloaded NC files (not in ARCO).
 
 Output:
   local_processed_data/ERA5/{case_name}/1_hours/{timestamp}.nc
 
 Variable coverage:
-  ARCO single-level  (17):        cape, cin, kx, totot, d2m, tcwv, tciw, tclw,
-                                  cp, crr, tp, vimd, t2m, msl, sp, cbh, hcc
-  ARCO pressure-level (7 × 37):   u, v, w, t, q, ciwc, clwc
+  ARCO single-level  (6):         cape, kx, totot, tciw, tclw, sp
+  ARCO pressure-level (3 × 37):   t, w, q (q used only to derive r)
   Derived  (1 × 37):              r  (relative humidity, from q + t)
-  CDS local (2 × 37):             crwc, cswc  (run download_era5_crwc_cswc.py first)
 
-  Total pressure-level vars: 10 × 37 = 370  ✓
+  Total channels (with lookback=3): 9 vars × 3 hours = 27 input channels
 
 Karin Pitlik
 """
@@ -45,8 +42,8 @@ MAX_LAT = 36.598
 MIN_LON = 27.954
 MAX_LON = 39.292
 
-BASE_PATH   = '/home/ubuntu/Desktop'
-ENTLN_PATH  = os.path.join(BASE_PATH, 'local_raw_data/ENTLN')
+BASE_PATH   = '/home/ec2-user'
+ENTLN_PATH  = os.path.join(BASE_PATH, 'local_processed_data/ENTLN')
 OUTPUT_PATH = os.path.join(BASE_PATH, 'local_processed_data/ERA5')
 
 ARCO_ZARR_PATH = 'gs://gcp-public-data-arco-era5/ar/full_37-1h-0p25deg-chunk-1.zarr-v3'
@@ -59,41 +56,22 @@ PRESSURE_LEVELS = [
     950, 975, 1000
 ]
 
-# ARCO long name → short name
+# ARCO long name → short name  (only vars we need)
+# q (specific_humidity) is fetched solely to derive r; it is NOT saved to NC
 ARCO_PRESSURE_VARS = {
-    'u_component_of_wind':                 'u',
-    'v_component_of_wind':                 'v',
-    'vertical_velocity':                   'w',
-    'temperature':                         't',
-    'specific_humidity':                   'q',
+    'temperature':       't',
+    'vertical_velocity': 'w',
+    'specific_humidity': 'q',   # used only to derive r — not written to output
     'specific_cloud_ice_water_content':    'ciwc',
-    'specific_cloud_liquid_water_content': 'clwc',
-}
-
-# Local CDS files for variables missing from ARCO (short_name → filename stem)
-CDS_PRESSURE_VARS = {
-    'crwc': 'specific_rain_water_content',   # filename: specific_rain_water_content.nc
-    'cswc': 'specific_snow_water_content',   # filename: specific_snow_water_content.nc
 }
 
 ARCO_SINGLE_VARS = {
-    'convective_available_potential_energy':     'cape',
-    'convective_inhibition':                     'cin',
-    'k_index':                                   'kx',
-    'total_totals_index':                        'totot',
-    '2m_dewpoint_temperature':                   'd2m',
-    'total_column_water_vapour':                 'tcwv',
-    'total_column_cloud_ice_water':              'tciw',
-    'total_column_cloud_liquid_water':           'tclw',
-    'convective_precipitation':                  'cp',
-    'convective_rain_rate':                      'crr',
-    'total_precipitation':                       'tp',
-    'vertically_integrated_moisture_divergence': 'vimd',
-    '2m_temperature':                            't2m',
-    'mean_sea_level_pressure':                   'msl',
-    'surface_pressure':                          'sp',
-    'cloud_base_height':                         'cbh',
-    'high_cloud_cover':                          'hcc',
+    'convective_available_potential_energy': 'cape',
+    'k_index':                               'kx',
+    'total_totals_index':                    'totot',
+    'total_column_cloud_ice_water':          'tciw',
+    'total_column_cloud_liquid_water':       'tclw',
+    'surface_pressure':                      'sp',
 }
 
 
@@ -110,6 +88,57 @@ def open_arco_store():
     print(f"  ARCO store opened. Available variables: {len(list(ds.data_vars))}")
     print(f"  Time range: {pd.Timestamp(ds.time.values[0])} → {pd.Timestamp(ds.time.values[-1])}")
     return ds
+
+def load_cds_pressure_batch(case_name, start_dt, end_dt):
+    """
+    Load cswc and z from local CDS-downloaded NC files for a case.
+    Returns dict: { 'cswc': (DataArray, plevel_dim), 'z': (DataArray, plevel_dim) }
+    """
+    pressure_folder = os.path.join(
+        OUTPUT_PATH, case_name, 'ERA5_pressure'
+    )
+    result = {}
+    var_map = {
+        'specific_snow_water_content': 'cswc',
+        'geopotential':                'z',
+    }
+
+    for file_stem, short_name in var_map.items():
+        nc_path = os.path.join(pressure_folder, f'{file_stem}.nc')
+        if not os.path.exists(nc_path):
+            print(f"  WARNING: {short_name} not found at {nc_path}")
+            continue
+
+        ds = xr.open_dataset(nc_path)
+        if 'valid_time' in ds.coords:
+            ds = ds.rename({'valid_time': 'time'})
+
+        # find pressure dim
+        plevel_dim = next(
+            (d for d in ['pressure_level', 'level', 'plev'] if d in ds.dims),
+            None
+        )
+        if plevel_dim is None:
+            print(f"  WARNING: No pressure dim in {nc_path}")
+            ds.close()
+            continue
+
+        var_name = list(ds.data_vars)[0]
+        t_slice  = slice(start_dt, end_dt - pd.Timedelta(hours=1))
+        da = (
+            ds[var_name]
+            .sel(
+                time=t_slice,
+                latitude=slice(MAX_LAT, MIN_LAT),
+                longitude=slice(MIN_LON, MAX_LON),
+            )
+            .load()
+        )
+        result[short_name] = (da, plevel_dim)
+        ds.close()
+        print(f"  Loaded CDS {short_name}: shape {da.shape}")
+
+    return result
 
 
 # ============================================================
@@ -131,79 +160,94 @@ def derive_relative_humidity(t_da, q_da, plevel_hpa):
     -------
     xarray.DataArray  relative humidity in %
     """
-    T_c = t_da - 273.15                                          # K → °C
+    T_c   = t_da - 273.15                                        # K → °C
     e_sat = 6.112 * np.exp(17.67 * T_c / (T_c + 243.5))         # hPa, Bolton 1980
-    p = float(plevel_hpa)
-    e = q_da * p / (0.622 + 0.378 * q_da)                       # hPa
-    rh = 100.0 * e / e_sat
-    rh = rh.clip(0.0, 100.0)
+    p     = float(plevel_hpa)
+    e     = q_da * p / (0.622 + 0.378 * q_da)                   # hPa
+    rh    = 100.0 * e / e_sat
+    rh    = rh.clip(0.0, 100.0)
     return rh
 
 
-# ============================================================
-#  LOAD crwc + cswc FROM LOCAL CDS NC FILES
-# ============================================================
-
-def load_cds_pressure_batch(case_name, start_dt, end_dt):
+def calculate_proxy_lpi(t_slice, w_slice, cds_batch, t_timestamp, 
+                         plevel_dim, cape_2d, PRESSURE_LEVELS):
     """
-    Load crwc and cswc from local CDS-downloaded NC files for a case.
-    Returns a dict: { 'crwc': DataArray(time, level, lat, lon),
-                      'cswc': DataArray(time, level, lat, lon) }
-    or an empty dict if files are not found.
+    Compute proxy LPI from 3D pressure-level fields at a single timestep.
+    Requires: t (temperature), w (vertical velocity), 
+              cswc (snow water), z (geopotential), cape (surface)
+    Returns: 2D xarray.DataArray [lat, lon]
     """
-    pressure_folder = os.path.join(BASE_PATH, 'local_raw_data', case_name, 'ERA5_pressure')
-    result = {}
+    g  = 9.80665
+    Rd = 287.05
 
-    for short_name, file_stem in CDS_PRESSURE_VARS.items():
-        nc_path = os.path.join(pressure_folder, f'{file_stem}.nc')
-        if not os.path.exists(nc_path):
-            print(f"  WARNING: {short_name} not found at {nc_path} — will be missing from output")
-            continue
+    # Get cswc and z for this timestep
+    if 'cswc' not in cds_batch or 'z' not in cds_batch:
+        return None
 
-        ds = xr.open_dataset(nc_path)
+    cswc_da, cswc_plevel_dim = cds_batch['cswc']
+    z_da,    z_plevel_dim    = cds_batch['z']
 
-        # Rename valid_time → time if needed
-        if 'valid_time' in ds.coords:
-            ds = ds.rename({'valid_time': 'time'})
+    try:
+        cswc_t = cswc_da.sel(time=t_timestamp)
+        z_t    = z_da.sel(time=t_timestamp)
+    except KeyError:
+        return None
 
-        # Find the variable (CDS may name it differently)
-        var_name = None
-        for v in ds.data_vars:
-            if short_name in v.lower() or file_stem.split('_')[1] in v.lower():
-                var_name = v
-                break
-        if var_name is None:
-            var_name = list(ds.data_vars)[0]   # fallback: take first variable
+    # Build 3D arrays aligned on pressure levels
+    levels = [l for l in PRESSURE_LEVELS]
 
-        # Find pressure dimension
-        plevel_dim = None
-        for dim in ['pressure_level', 'level', 'plev']:
-            if dim in ds.dims:
-                plevel_dim = dim
-                break
+    # Stack into 3D [level, lat, lon]
+    t_3d    = t_slice['temperature'].drop_vars(plevel_dim, errors='ignore')
+    w_3d    = w_slice['vertical_velocity'].drop_vars(plevel_dim, errors='ignore')
+    cswc_3d = cswc_t.drop_vars(cswc_plevel_dim, errors='ignore')
+    z_3d    = z_t.drop_vars(z_plevel_dim, errors='ignore')
 
-        if plevel_dim is None:
-            print(f"  WARNING: No pressure dimension in {nc_path} — skipping {short_name}")
-            ds.close()
-            continue
+    # Convert geopotential → geopotential height (m)
+    Z_height = z_3d / g
 
-        # Crop to domain and case time window
-        t_slice = slice(start_dt, end_dt - pd.Timedelta(hours=1))
-        da = (
-            ds[var_name]
-            .sel(
-                time=t_slice,
-                latitude=slice(MAX_LAT, MIN_LAT),
-                longitude=slice(MIN_LON, MAX_LON),
-            )
-            .load()
-        )
-        result[short_name] = (da, plevel_dim)
-        ds.close()
-        print(f"  Loaded local CDS {short_name}: shape {da.shape}")
+    # Convert omega (Pa/s) → w (m/s)
+    P_pa = xr.DataArray(
+        [l * 100.0 for l in levels],
+        dims=[plevel_dim]
+    )
+    rho  = P_pa / (Rd * t_3d)
+    W    = -w_3d / (rho * g)
 
-    return result
+    # Charging zone mask: 0°C to -20°C
+    in_zone = (t_3d <= 273.15) & (t_3d >= 253.15)
 
+    # Charging layer depth ΔZ
+    Z_masked = Z_height.where(in_zone)
+    Z_top    = Z_masked.max(dim=plevel_dim)
+    Z_bot    = Z_masked.min(dim=plevel_dim)
+    delta_Z  = (Z_top - Z_bot).where((Z_top - Z_bot) > 0)
+
+    # Get ciwc from ARCO (already in pl_slice)
+    # Use tciw as proxy if ciwc not available at levels
+    qi = t_slice['specific_cloud_ice_water_content'] if 'specific_cloud_ice_water_content' in t_slice else None
+    print(f"  DEBUG: qi is None = {qi is None}, t_slice vars = {list(t_slice.data_vars)}")
+    if qi is None:
+        return None
+    qi = qi.where(qi > 0, 0.0)
+    qs = cswc_3d.where(cswc_3d > 0, 0.0)
+
+    # Microphysical term
+    numerator   = qi * qs
+    denominator = (np.sqrt(qi) + np.sqrt(qs)) ** 2
+    micro_term  = xr.where(denominator > 0, numerator / denominator, 0.0)
+
+    # Updraft only
+    W_up      = W.where(W > 0, 0.0)
+    integrand = (W_up * micro_term).where(in_zone, 0.0)
+
+    # Integrate over pressure levels
+    integral = integrand.integrate(coord=plevel_dim)
+    proxy_lpi = (integral / delta_Z).fillna(0.0)
+
+    # CAPE mask
+    proxy_lpi = proxy_lpi.where(cape_2d >= 100.0, 0.0)
+
+    return proxy_lpi
 
 # ============================================================
 #  BATCH-LOAD ERA5 FOR AN ENTIRE CASE  (one GCS fetch)
@@ -211,23 +255,21 @@ def load_cds_pressure_batch(case_name, start_dt, end_dt):
 
 def load_case_from_arco(arco_ds, start_dt, end_dt):
     """
-    Load ALL ERA5 variables for the case time window in a single batch.
-    Crops to the domain and pulls into RAM once — much faster than per-hour fetches.
+    Load all required ERA5 variables for the case time window in a single batch.
+    Crops to the domain and pulls into RAM once.
 
     Returns
     -------
-    sl_batch  : xarray.Dataset  single-level vars,  dims (time, latitude, longitude)
-    pl_batch  : xarray.Dataset  pressure-level vars, dims (time, level, latitude, longitude)
+    sl_batch  : xarray.Dataset  single-level vars,   dims (time, latitude, longitude)
+    pl_batch  : xarray.Dataset  pressure-level vars,  dims (time, level, latitude, longitude)
     plevel_dim: str             name of the pressure dimension in pl_batch
     """
-    # ── Identify available variables ────────────────────────────────────────
     avail_single   = [k for k in ARCO_SINGLE_VARS   if k in arco_ds.data_vars]
     avail_pressure = [k for k in ARCO_PRESSURE_VARS if k in arco_ds.data_vars]
 
-    # ERA5 time slice (inclusive on both ends)
     t_slice = slice(start_dt, end_dt - pd.Timedelta(hours=1))
 
-    print(f"  Fetching single-level  vars from ARCO: {len(avail_single)} vars ...")
+    print(f"  Fetching single-level vars from ARCO: {len(avail_single)} vars ...")
     sl_batch = (
         arco_ds[avail_single]
         .sel(
@@ -235,7 +277,7 @@ def load_case_from_arco(arco_ds, start_dt, end_dt):
             latitude=slice(MAX_LAT, MIN_LAT),
             longitude=slice(MIN_LON, MAX_LON),
         )
-        .load()   # ← ONE network fetch for the whole case
+        .load()
     )
     print(f"  Single-level fetch done. Shape example: {sl_batch[avail_single[0]].shape}")
 
@@ -257,7 +299,7 @@ def load_case_from_arco(arco_ds, start_dt, end_dt):
                 latitude=slice(MAX_LAT, MIN_LAT),
                 longitude=slice(MIN_LON, MAX_LON),
             )
-            .load()   # ← ONE network fetch for the whole case
+            .load()
         )
         print(f"  Pressure-level fetch done. Shape example: {pl_batch[avail_pressure[0]].shape}")
     else:
@@ -273,9 +315,10 @@ def load_case_from_arco(arco_ds, start_dt, end_dt):
 def extract_timestep(sl_batch, pl_batch, plevel_dim, cds_batch, timestamp):
     """
     Slice a single hour from the pre-loaded batch datasets.
-    Flattens pressure-level vars to e.g. u_500, ciwc_850.
-    Derives relative humidity (r_*) from q and t.
-    Merges crwc + cswc from local CDS files.
+    Saves: t_*, w_*, r_* (derived from q+t) for all pressure levels.
+    Saves: cape, kx, totot, tciw, tclw, sp at surface.
+    Note: q is used only to derive r and is NOT written to the output NC file.
+
     Returns an xarray.Dataset with dims (latitude, longitude) only.
     """
     t = pd.Timestamp(timestamp)
@@ -287,11 +330,13 @@ def extract_timestep(sl_batch, pl_batch, plevel_dim, cds_batch, timestamp):
         if long_name in sl_slice:
             all_vars[short_name] = sl_slice[long_name].squeeze(drop=True)
 
-    # ── ARCO Pressure-level + derived RH ────────────────────────────────────
+    # ── Pressure-level: t, w, and derived r ─────────────────────────────────
     if pl_batch is not None and plevel_dim is not None:
         pl_slice = pl_batch.sel(time=t)
+
+        # Save t and w directly; skip q (only needed for r derivation)
         for long_name, short_name in ARCO_PRESSURE_VARS.items():
-            if long_name not in pl_slice:
+            if long_name not in pl_slice or short_name == 'q':
                 continue
             var_all_levels = pl_slice[long_name]
             for plevel in PRESSURE_LEVELS:
@@ -302,7 +347,7 @@ def extract_timestep(sl_batch, pl_batch, plevel_dim, cds_batch, timestamp):
                 except KeyError:
                     pass
 
-        # ── Derive r (relative humidity) from q + t ──────────────────────
+        # Derive r (relative humidity) from q + t
         if 'temperature' in pl_slice and 'specific_humidity' in pl_slice:
             t_all = pl_slice['temperature']
             q_all = pl_slice['specific_humidity']
@@ -314,20 +359,35 @@ def extract_timestep(sl_batch, pl_batch, plevel_dim, cds_batch, timestamp):
                     all_vars[rh_name] = derive_relative_humidity(t_lev, q_lev, plevel)
                 except KeyError:
                     pass
-
-    # ── CDS local vars: crwc + cswc ──────────────────────────────────────────
-    for short_name, (da, cds_plevel_dim) in cds_batch.items():
-        try:
-            da_t = da.sel(time=t)
-        except KeyError:
-            continue
-        for plevel in PRESSURE_LEVELS:
-            new_name = f"{short_name}_{int(plevel)}"
+        # ── CDS pressure-level vars: cswc, z ────────────────────────────────
+        for short_name, (da, cds_plevel_dim) in cds_batch.items():
             try:
-                arr = da_t.sel({cds_plevel_dim: plevel})
-                all_vars[new_name] = arr.drop_vars(cds_plevel_dim, errors='ignore').squeeze(drop=True)
+                da_t = da.sel(time=t)
             except KeyError:
-                pass
+                continue
+            for plevel in PRESSURE_LEVELS:
+                new_name = f"{short_name}_{int(plevel)}"
+                try:
+                    arr = da_t.sel({cds_plevel_dim: plevel})
+                    all_vars[new_name] = arr.drop_vars(
+                        cds_plevel_dim, errors='ignore'
+                    ).squeeze(drop=True)
+                except KeyError:
+                    pass
+                
+        cape_2d = all_vars.get('cape')
+        if cape_2d is not None and pl_batch is not None:
+            lpi = calculate_proxy_lpi(
+                t_slice      = pl_slice,
+                w_slice      = pl_slice,
+                cds_batch    = cds_batch,
+                t_timestamp  = t,
+                plevel_dim   = plevel_dim,
+                cape_2d      = cape_2d,
+                PRESSURE_LEVELS = PRESSURE_LEVELS,
+            )
+            if lpi is not None:
+                all_vars['lpi'] = lpi
 
     if not all_vars:
         return None
@@ -344,11 +404,11 @@ def load_entln_mat(mat_path):
     key = [k for k in S.keys() if not k.startswith('_')][0]
     entln = S[key]
 
-    lats    = np.array(entln.lat).flatten().astype(float)
-    lons    = np.array(entln.lon).flatten().astype(float)
-    utc_raw = np.array(entln.UTC).flatten()
+    lats     = np.array(entln.lat).flatten().astype(float)
+    lons     = np.array(entln.lon).flatten().astype(float)
+    utc_raw  = np.array(entln.UTC).flatten()
     utc_strs = [str(u).strip() for u in utc_raw]
-    utc = pd.to_datetime(utc_strs, format='%d-%b-%Y %H:%M:%S', errors='coerce')
+    utc      = pd.to_datetime(utc_strs, format='%d-%b-%Y %H:%M:%S', errors='coerce')
 
     df = pd.DataFrame({'lat': lats, 'lon': lons, 'UTC': utc})
     return df.dropna(subset=['UTC'])
@@ -360,10 +420,8 @@ def load_entln_mat(mat_path):
 
 def bin_entln_to_grid(df_entln, lats_1d, lons_1d):
     """Bin lightning pulses onto the ERA5 lat/lon grid."""
-    nlat, nlon = len(lats_1d), len(lons_1d)
-
     if df_entln.empty:
-        return np.zeros((nlat, nlon), dtype=np.float32)
+        return np.zeros((len(lats_1d), len(lons_1d)), dtype=np.float32)
 
     dlat = abs(float(lats_1d[1]) - float(lats_1d[0])) / 2.0
     dlon = abs(float(lons_1d[1]) - float(lons_1d[0])) / 2.0
@@ -441,11 +499,11 @@ def process_case(case_name, start_str, end_str, arco_ds):
     out_folder = os.path.join(OUTPUT_PATH, case_name, '1_hours')
     os.makedirs(out_folder, exist_ok=True)
 
-    start_dt = pd.Timestamp(start_str)
-    end_dt   = pd.Timestamp(end_str) + pd.Timedelta(days=1)
+    start_dt   = pd.Timestamp(start_str)
+    end_dt     = pd.Timestamp(end_str) + pd.Timedelta(days=1)
     case_times = pd.date_range(start=start_dt, end=end_dt, freq='1h', inclusive='left')
 
-    # Check which files already exist — skip the whole case if all done
+    # Skip timesteps whose output file already exists
     missing_times = []
     for t in case_times:
         tstr     = t.strftime('%Y-%m-%d_%H_%M_%S')
@@ -471,18 +529,14 @@ def process_case(case_name, start_str, end_str, arco_ds):
     # ── ONE batch fetch from ARCO for the whole case ─────────────────────
     sl_batch, pl_batch, plevel_dim = load_case_from_arco(arco_ds, start_dt, end_dt)
 
+    # ── Load CDS vars (cswc, z) for LPI ──────────────────────────────────
+    cds_batch = load_cds_pressure_batch(case_name, start_dt, end_dt)
+
     lats = sl_batch.latitude.values
     lons = sl_batch.longitude.values
     print(f"  Domain grid: {len(lats)} lats × {len(lons)} lons")
 
-    # ── Load crwc + cswc from local CDS files ────────────────────────────
-    cds_batch = load_cds_pressure_batch(case_name, start_dt, end_dt)
-    if cds_batch:
-        print(f"  CDS local vars loaded: {list(cds_batch.keys())}")
-    else:
-        print("  No CDS local vars found (crwc/cswc will be absent). Run download_era5_crwc_cswc.py first.")
-
-    # ── Iterate over hours in memory ─────────────────────────────────────
+    # ── Iterate over hours in memory ──────────────────────────────────────
     n_ok = n_skip = 0
     for t_start in missing_times:
         t_end    = t_start + pd.Timedelta(hours=1)
@@ -502,7 +556,7 @@ def process_case(case_name, start_str, end_str, arco_ds):
             n_skip += 1
             continue
 
-        mask_t = (df_entln_full['UTC'] >= t_start) & (df_entln_full['UTC'] < t_end)
+        mask_t         = (df_entln_full['UTC'] >= t_start) & (df_entln_full['UTC'] < t_end)
         lightning_grid = bin_entln_to_grid(df_entln_full[mask_t], lats, lons)
 
         save_hourly_nc(outfile, era5_slice, lightning_grid, lats, lons, t_start)
